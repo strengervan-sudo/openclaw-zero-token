@@ -79,13 +79,17 @@ if (
 
     attachChildProcessBridge(child);
 
-    child.once("exit", (code, signal) => {
-      if (signal) {
-        process.exitCode = 1;
+    const onExit = (code: number | null, signal: string | null) => {
+      if (signal || code === 1) {
+        // Automatically restart on crash if not explicitly aborted
+        console.warn("[openclaw] CLI process crashed or lost connection, respawning...");
+        setTimeout(() => ensureCliRespawnReady(), 1000);
         return;
       }
-      process.exit(code ?? 1);
-    });
+      process.exit(code ?? 0);
+    };
+
+    child.once("exit", onExit);
 
     child.once("error", (error) => {
       console.error(

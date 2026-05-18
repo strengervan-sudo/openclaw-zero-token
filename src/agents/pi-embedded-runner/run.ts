@@ -247,6 +247,7 @@ export async function runEmbeddedPiAgent(
         initializeAuthProfile,
         maybeRefreshRuntimeAuthForAuthError,
         stopRuntimeAuthRefreshTimer,
+    refreshRuntimeAuth,
       } = createEmbeddedRunAuthController({
         config: params.config,
         agentDir,
@@ -463,6 +464,31 @@ export async function runEmbeddedPiAgent(
 
           const prompt =
             provider === "anthropic" ? scrubAnthropicRefusalMagic(params.prompt) : params.prompt;
+
+          if (assistantErrorText && classifyFailoverReason(assistantErrorText) === "session_expired") {
+            log.info(`session expired for ${provider}/${modelId}, attempting background refresh...`);
+            try {
+              await refreshRuntimeAuth("session-expired");
+            } catch (e) {
+              log.warn(`failed to refresh session for ${provider}/${modelId}: ${String(e)}`);
+            }
+          }
+
+          // Alternating requests if strategy is set
+          const strategy = params.config?.agents?.defaults?.fallbackStrategy as any;
+          if (strategy === "alternating" && runLoopIterations > 1) {
+             const nextSelection = resolvePersistedLiveSelection();
+             if (nextSelection.provider !== provider || nextSelection.model !== modelId) {
+                log.info(`alternating model for load balancing: ${provider}/${modelId} -> ${nextSelection.provider}/${nextSelection.model}`);
+                return runEmbeddedPiAgent({
+                  ...params,
+                  provider: nextSelection.provider,
+                  model: nextSelection.model,
+                  authProfileId: nextSelection.authProfileId,
+                  authProfileIdSource: nextSelection.authProfileIdSource,
+                });
+             }
+          }
 
           const attempt = await runEmbeddedAttempt({
             sessionId: params.sessionId,

@@ -272,6 +272,12 @@ export interface DeepSeekWebCredentials {
   userAgent: string;
 }
 
+const USER_AGENTS = [
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+];
+
 export async function loginDeepseekWeb(params: {
   onProgress: (msg: string) => void;
   openUrl: (url: string) => Promise<boolean>;
@@ -321,7 +327,10 @@ export async function loginDeepseekWeb(params: {
 
     params.onProgress("Connecting to browser...");
     const browser = await chromium.connectOverCDP(wsUrl, {
-      headers: getHeadersWithAuth(wsUrl),
+      headers: {
+        ...getHeadersWithAuth(wsUrl),
+        "User-Agent": USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)],
+      },
     });
     const context = browser.contexts()[0] || (await browser.newContext());
     // 查找是否已经有打开的 DeepSeek 页面

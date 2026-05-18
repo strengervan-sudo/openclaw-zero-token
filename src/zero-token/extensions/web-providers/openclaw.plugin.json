@@ -1,0 +1,6 @@
+{
+  "id": "web-providers",
+  "name": "Web Providers",
+  "description": "Zero Token Web Providers (DeepSeek, Claude, ChatGPT, etc.)",
+  "version": "1.0.0"
+}

@@ -66,8 +66,11 @@ export function isFallbackSummaryError(err: unknown): err is FallbackSummaryErro
   return err instanceof FallbackSummaryError;
 }
 
+export type ModelFallbackStrategy = "sequential" | "parallel" | "alternating";
+
 export type ModelFallbackRunOptions = {
   allowTransientCooldownProbe?: boolean;
+  strategy?: ModelFallbackStrategy;
 };
 
 type ModelFallbackRunFn<T> = (
@@ -400,7 +403,24 @@ function resolveFallbackCandidates(params: {
     addExplicitCandidate({ provider: primary.provider, model: primary.model });
   }
 
+  // Automatically add local models as final safety net if not already present
+  const localProviders = ["ollama", "vllm"];
+  for (const localProvider of localProviders) {
+    const localConfig = resolveProviderConfig(params.cfg, localProvider);
+    if (localConfig && Array.isArray(localConfig.models)) {
+      for (const m of localConfig.models) {
+        if (m.id) {
+          addExplicitCandidate({ provider: localProvider, model: m.id });
+        }
+      }
+    }
+  }
+
   return candidates;
+}
+
+function resolveProviderConfig(cfg: OpenClawConfig | undefined, provider: string): any {
+  return cfg?.models?.providers?.[provider];
 }
 
 const lastProbeAttempt = new Map<string, number>();
@@ -594,13 +614,55 @@ export async function runWithModelFallback<T>(params: {
   fallbacksOverride?: string[];
   run: ModelFallbackRunFn<T>;
   onError?: ModelFallbackErrorHandler;
+  strategy?: ModelFallbackStrategy;
 }): Promise<ModelFallbackRunResult<T>> {
-  const candidates = resolveFallbackCandidates({
+  const strategy = params.strategy ?? (params.cfg?.agents?.defaults?.fallbackStrategy as ModelFallbackStrategy) ?? "sequential";
+
+  let candidates = resolveFallbackCandidates({
     cfg: params.cfg,
     provider: params.provider,
     model: params.model,
     fallbacksOverride: params.fallbacksOverride,
   });
+
+  if (strategy === "alternating") {
+    // Round-robin based on some stable session/run factor if possible, or just random for now
+    const offset = Math.floor(Math.random() * candidates.length);
+    candidates = [...candidates.slice(offset), ...candidates.slice(0, offset)];
+  }
+
+  if (strategy === "parallel" && candidates.length > 1) {
+    log.info(`[model-fallback] executing ${candidates.length} candidates in parallel`);
+    const promises = candidates.map(async (candidate, i) => {
+      const runResult = await runFallbackCandidate({
+        run: params.run,
+        provider: candidate.provider,
+        model: candidate.model,
+        options: { strategy },
+      });
+      if (runResult.ok) {
+        return buildFallbackSuccess({
+          result: runResult.result,
+          provider: candidate.provider,
+          model: candidate.model,
+          attempts: [], // We don't have sequential attempts here
+        });
+      }
+      throw runResult.error;
+    });
+
+    try {
+      // @ts-ignore
+      return await Promise.any(promises);
+    } catch (err: any) {
+      // All failed
+      if (err.errors) {
+        throw new Error(`All ${candidates.length} parallel candidates failed: ${err.errors.map((e: any) => e.message).join(", ")}`);
+      }
+      throw new Error(`All ${candidates.length} parallel candidates failed.`);
+    }
+  }
+
   const authStore = params.cfg
     ? ensureAuthProfileStore(params.agentDir, { allowKeychainPrompt: false })
     : null;
