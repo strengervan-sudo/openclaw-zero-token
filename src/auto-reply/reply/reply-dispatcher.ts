@@ -24,16 +24,24 @@ type ReplyDispatchDeliverer = (
 const DEFAULT_HUMAN_DELAY_MIN_MS = 800;
 const DEFAULT_HUMAN_DELAY_MAX_MS = 2500;
 
-/** Generate a random delay within the configured range. */
-function getHumanDelay(config: HumanDelayConfig | undefined): number {
+/** Generate a random delay within the configured range, optionally scaled by content length. */
+function getHumanDelay(config: HumanDelayConfig | undefined, payload?: ReplyPayload): number {
   const mode = config?.mode ?? "off";
   if (mode === "off") {
     return 0;
   }
-  const min =
+  let min =
     mode === "custom" ? (config?.minMs ?? DEFAULT_HUMAN_DELAY_MIN_MS) : DEFAULT_HUMAN_DELAY_MIN_MS;
-  const max =
+  let max =
     mode === "custom" ? (config?.maxMs ?? DEFAULT_HUMAN_DELAY_MAX_MS) : DEFAULT_HUMAN_DELAY_MAX_MS;
+
+  // Scale delay based on content length for more realistic imitation
+  if (payload?.text && payload.text.length > 100) {
+    const scale = Math.min(2, 1 + (payload.text.length - 100) / 1000);
+    min *= scale;
+    max *= scale;
+  }
+
   if (max <= min) {
     return min;
   }
@@ -163,7 +171,7 @@ export function createReplyDispatcher(options: ReplyDispatcherOptions): ReplyDis
       .then(async () => {
         // Add human-like delay between block replies for natural rhythm.
         if (shouldDelay) {
-          const delayMs = getHumanDelay(options.humanDelay);
+          const delayMs = getHumanDelay(options.humanDelay, normalized);
           if (delayMs > 0) {
             await sleep(delayMs);
           }

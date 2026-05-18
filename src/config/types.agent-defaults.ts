@@ -272,6 +272,8 @@ export type AgentDefaultsConfig = {
   };
   /** Max concurrent agent runs across all conversations. Default: 1 (sequential). */
   maxConcurrent?: number;
+  /** Model fallback strategy ("sequential", "parallel", "alternating"). Default: "sequential". */
+  fallbackStrategy?: "sequential" | "parallel" | "alternating";
   /** Sub-agent defaults (spawned via sessions_spawn). */
   subagents?: {
     /** Max concurrent sub-agent runs (global lane: "subagent"). Default: 1. */

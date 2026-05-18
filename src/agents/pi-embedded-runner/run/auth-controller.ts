@@ -481,5 +481,6 @@ export function createEmbeddedRunAuthController(params: {
     initializeAuthProfile,
     maybeRefreshRuntimeAuthForAuthError,
     stopRuntimeAuthRefreshTimer,
+    refreshRuntimeAuth,
   };
 }
