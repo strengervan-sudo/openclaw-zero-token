@@ -14,11 +14,23 @@ export type AgentModelEntryConfig = {
   params?: Record<string, unknown>;
   /** Enable streaming for this model (default: true, false for Ollama to avoid SDK issue #1205). */
   streaming?: boolean;
+  /** Explicitly mark model as online (true) or local (false). */
+  isOnline?: boolean;
+  /** Optional cost weight for the 'alternating' strategy (higher is more expensive). */
+  costWeight?: number;
 };
 
 export type AgentModelListConfig = {
   primary?: string;
   fallbacks?: string[];
+  /** Fallback strategy: sequential, parallel (racing), or alternating (round-robin). */
+  fallbackStrategy?: "sequential" | "parallel" | "alternating";
+  /** Base delay in milliseconds between sequential calls for anti-detection. */
+  baseDelayMs?: number;
+  /** Maximum number of online model attempts before giving up. */
+  maxOnlineAttempts?: number;
+  /** Number of online models to include in the fallback rotation. */
+  onlineFallbackCount?: number;
 };
 
 export type AgentContextPruningConfig = {

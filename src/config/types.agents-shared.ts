@@ -12,6 +12,14 @@ export type AgentModelConfig =
       primary?: string;
       /** Per-agent model fallbacks (provider/model). */
       fallbacks?: string[];
+      /** Fallback strategy: sequential, parallel (racing), or alternating (round-robin). */
+      fallbackStrategy?: "sequential" | "parallel" | "alternating";
+      /** Base delay in milliseconds between sequential calls for anti-detection. */
+      baseDelayMs?: number;
+      /** Maximum number of online model attempts before giving up. */
+      maxOnlineAttempts?: number;
+      /** Number of online models to include in the fallback rotation. */
+      onlineFallbackCount?: number;
     };
 
 export type AgentSandboxConfig = {

@@ -2,6 +2,7 @@ import type { OpenClawConfig } from "../config/config.js";
 import {
   resolveAgentModelFallbackValues,
   resolveAgentModelPrimaryValue,
+  toAgentModelListLike,
 } from "../config/model-input.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 import { sanitizeForLog } from "../terminal/ansi.js";
@@ -26,7 +27,11 @@ import {
   shouldUseTransientCooldownProbeSlot,
 } from "./failover-policy.js";
 import { logModelFallbackDecision } from "./model-fallback-observation.js";
-import type { FallbackAttempt, ModelCandidate } from "./model-fallback.types.js";
+import type {
+  CallAttemptResult,
+  FallbackAttempt,
+  ModelCandidate,
+} from "./model-fallback.types.js";
 import {
   buildConfiguredAllowlistKeys,
   buildModelAliasIndex,
@@ -76,6 +81,13 @@ type ModelFallbackRunFn<T> = (
   options?: ModelFallbackRunOptions,
 ) => Promise<T>;
 
+const sleep = (delayMs: number): Promise<void> => {
+  if (delayMs <= 0) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => setTimeout(resolve, delayMs));
+};
+
 /**
  * Fallback abort check. Only treats explicit AbortError names as user aborts.
  * Message-based checks (e.g., "aborted") can mask timeouts and skip fallback.
@@ -95,34 +107,60 @@ function shouldRethrowAbort(err: unknown): boolean {
   return isFallbackAbortError(err) && !isTimeoutError(err);
 }
 
-function createModelCandidateCollector(allowlist: Set<string> | null | undefined): {
+function isOnlineProvider(provider: string): boolean {
+  const normalized = provider.toLowerCase();
+  return !["ollama", "vllm", "customlocal", "local"].includes(normalized);
+}
+
+function resolveModelCandidate(params: {
+  provider: string;
+  model: string;
+  cfg: OpenClawConfig | undefined;
+}): ModelCandidate {
+  const key = modelKey(params.provider, params.model);
+  const entry = params.cfg?.agents?.defaults?.models?.[key];
+
+  return {
+    provider: params.provider,
+    model: params.model,
+    isOnline: entry?.isOnline ?? isOnlineProvider(params.provider),
+    costWeight: entry?.costWeight,
+  };
+}
+
+function createModelCandidateCollector(params: {
+  allowlist: Set<string> | null | undefined;
+  cfg: OpenClawConfig | undefined;
+}): {
   candidates: ModelCandidate[];
-  addExplicitCandidate: (candidate: ModelCandidate) => void;
-  addAllowlistedCandidate: (candidate: ModelCandidate) => void;
+  addExplicitCandidate: (ref: { provider: string; model: string }) => void;
+  addAllowlistedCandidate: (ref: { provider: string; model: string }) => void;
 } {
   const seen = new Set<string>();
   const candidates: ModelCandidate[] = [];
 
-  const addCandidate = (candidate: ModelCandidate, enforceAllowlist: boolean) => {
-    if (!candidate.provider || !candidate.model) {
+  const addCandidate = (ref: { provider: string; model: string }, enforceAllowlist: boolean) => {
+    if (!ref.provider || !ref.model) {
       return;
     }
-    const key = modelKey(candidate.provider, candidate.model);
+    const key = modelKey(ref.provider, ref.model);
     if (seen.has(key)) {
       return;
     }
-    if (enforceAllowlist && allowlist && !allowlist.has(key)) {
+    if (enforceAllowlist && params.allowlist && !params.allowlist.has(key)) {
       return;
     }
     seen.add(key);
-    candidates.push(candidate);
+    candidates.push(
+      resolveModelCandidate({ provider: ref.provider, model: ref.model, cfg: params.cfg }),
+    );
   };
 
-  const addExplicitCandidate = (candidate: ModelCandidate) => {
-    addCandidate(candidate, false);
+  const addExplicitCandidate = (ref: { provider: string; model: string }) => {
+    addCandidate(ref, false);
   };
-  const addAllowlistedCandidate = (candidate: ModelCandidate) => {
-    addCandidate(candidate, true);
+  const addAllowlistedCandidate = (ref: { provider: string; model: string }) => {
+    addCandidate(ref, true);
   };
 
   return { candidates, addExplicitCandidate, addAllowlistedCandidate };
@@ -162,16 +200,21 @@ async function runFallbackCandidate<T>(params: {
   provider: string;
   model: string;
   options?: ModelFallbackRunOptions;
-}): Promise<{ ok: true; result: T } | { ok: false; error: unknown }> {
+}): Promise<CallAttemptResult<T>> {
+  const start = Date.now();
   try {
     const result = params.options
       ? await params.run(params.provider, params.model, params.options)
       : await params.run(params.provider, params.model);
     return {
-      ok: true,
+      success: true,
       result,
+      latencyMs: Date.now() - start,
+      provider: params.provider,
+      model: params.model,
     };
   } catch (err) {
+    const latencyMs = Date.now() - start;
     // Normalize abort-wrapped rate-limit errors (e.g. Google Vertex RESOURCE_EXHAUSTED)
     // so they become FailoverErrors and continue the fallback loop instead of aborting.
     const normalizedFailover = coerceToFailoverError(err, {
@@ -181,7 +224,13 @@ async function runFallbackCandidate<T>(params: {
     if (shouldRethrowAbort(err) && !normalizedFailover) {
       throw err;
     }
-    return { ok: false, error: normalizedFailover ?? err };
+    return {
+      success: false,
+      error: normalizedFailover ?? err,
+      latencyMs,
+      provider: params.provider,
+      model: params.model,
+    };
   }
 }
 
@@ -198,10 +247,10 @@ async function runFallbackAttempt<T>(params: {
     model: params.model,
     options: params.options,
   });
-  if (runResult.ok) {
+  if (runResult.success) {
     return {
       success: buildFallbackSuccess({
-        result: runResult.result,
+        result: runResult.result!,
         provider: params.provider,
         model: params.model,
         attempts: params.attempts,
@@ -288,7 +337,7 @@ function resolveImageFallbackCandidates(params: {
     defaultProvider: params.defaultProvider,
   });
   const { candidates, addExplicitCandidate, addAllowlistedCandidate } =
-    createModelCandidateCollector(allowlist);
+    createModelCandidateCollector({ allowlist, cfg: params.cfg });
 
   const addRaw = (raw: string, opts?: { allowlist?: boolean }) => {
     const resolved = resolveModelRefFromString({
@@ -354,7 +403,10 @@ function resolveFallbackCandidates(params: {
     cfg: params.cfg,
     defaultProvider,
   });
-  const { candidates, addExplicitCandidate } = createModelCandidateCollector(allowlist);
+  const { candidates, addExplicitCandidate } = createModelCandidateCollector({
+    allowlist,
+    cfg: params.cfg,
+  });
 
   addExplicitCandidate(normalizedPrimary);
 
@@ -595,23 +647,77 @@ export async function runWithModelFallback<T>(params: {
   run: ModelFallbackRunFn<T>;
   onError?: ModelFallbackErrorHandler;
 }): Promise<ModelFallbackRunResult<T>> {
-  const candidates = resolveFallbackCandidates({
+  const allCandidates = resolveFallbackCandidates({
     cfg: params.cfg,
     provider: params.provider,
     model: params.model,
     fallbacksOverride: params.fallbacksOverride,
   });
+
+  // Prioritize local models (isOnline === false) before online ones.
+  const candidates = [...allCandidates].sort((a, b) => {
+    if (a.isOnline === b.isOnline) {
+      return 0;
+    }
+    return a.isOnline ? 1 : -1;
+  });
+
   const authStore = params.cfg
     ? ensureAuthProfileStore(params.agentDir, { allowKeychainPrompt: false })
     : null;
   const attempts: FallbackAttempt[] = [];
-  let lastError: unknown;
   const cooldownProbeUsedProviders = new Set<string>();
 
   const hasFallbackCandidates = candidates.length > 1;
 
+  const config = toAgentModelListLike(params.cfg?.agents?.defaults?.model);
+  const strategy = config?.fallbackStrategy ?? "sequential";
+
+  if (strategy === "parallel" && hasFallbackCandidates) {
+    return runParallelFallback(params, candidates, authStore, attempts, cooldownProbeUsedProviders);
+  }
+  if (strategy === "alternating" && hasFallbackCandidates) {
+    return runAlternatingFallback(
+      params,
+      candidates,
+      authStore,
+      attempts,
+      cooldownProbeUsedProviders,
+    );
+  }
+
+  return runSequentialFallback(params, candidates, authStore, attempts, cooldownProbeUsedProviders);
+}
+
+async function runSequentialFallback<T>(
+  params: {
+    cfg: OpenClawConfig | undefined;
+    provider: string;
+    model: string;
+    runId?: string;
+    agentDir?: string;
+    run: ModelFallbackRunFn<T>;
+    onError?: ModelFallbackErrorHandler;
+  },
+  candidates: ModelCandidate[],
+  authStore: ReturnType<typeof ensureAuthProfileStore> | null,
+  attempts: FallbackAttempt[],
+  cooldownProbeUsedProviders: Set<string>,
+): Promise<ModelFallbackRunResult<T>> {
+  const hasFallbackCandidates = candidates.length > 1;
+  const config = toAgentModelListLike(params.cfg?.agents?.defaults?.model);
+  const baseDelayMs = config?.baseDelayMs ?? 0;
+  let lastError: unknown;
+
   for (let i = 0; i < candidates.length; i += 1) {
     const candidate = candidates[i];
+
+    if (i > 0 && baseDelayMs > 0) {
+      // Anti-detection: natural-looking jittered delay between sequential attempts.
+      const jitter = Math.random() * 0.5 + 0.75; // 75% to 125% of baseDelayMs
+      await sleep(baseDelayMs * jitter);
+    }
+
     const isPrimary = i === 0;
     const requestedModel =
       params.provider === candidate.provider && params.model === candidate.model;
@@ -842,6 +948,202 @@ export async function runWithModelFallback<T>(params: {
       candidates,
     }),
   });
+}
+
+async function runParallelFallback<T>(
+  params: {
+    cfg: OpenClawConfig | undefined;
+    provider: string;
+    model: string;
+    runId?: string;
+    agentDir?: string;
+    run: ModelFallbackRunFn<T>;
+    onError?: ModelFallbackErrorHandler;
+  },
+  candidates: ModelCandidate[],
+  authStore: ReturnType<typeof ensureAuthProfileStore> | null,
+  attempts: FallbackAttempt[],
+  cooldownProbeUsedProviders: Set<string>,
+): Promise<ModelFallbackRunResult<T>> {
+  const config = toAgentModelListLike(params.cfg?.agents?.defaults?.model);
+  const maxOnlineAttempts = config?.maxOnlineAttempts ?? Number.POSITIVE_INFINITY;
+  const onlineFallbackCount = config?.onlineFallbackCount ?? candidates.length;
+
+  const onlineCandidates = candidates.filter((c) => c.isOnline).slice(0, onlineFallbackCount);
+  const localCandidates = candidates.filter((c) => !c.isOnline);
+
+  // Parallel strategy:
+  // 1. Try local models sequentially first (often free and low latency).
+  // 2. If local fails, race the online models (up to onlineFallbackCount).
+
+  if (localCandidates.length > 0) {
+    try {
+      return await runSequentialFallback(
+        params,
+        localCandidates,
+        authStore,
+        attempts,
+        cooldownProbeUsedProviders,
+      );
+    } catch (err) {
+      if (!onlineCandidates.length) {
+        throw err;
+      }
+      // Continue to online racing if local failed.
+    }
+  }
+
+  const raceCandidates = onlineCandidates.slice(0, maxOnlineAttempts);
+
+  const race = raceCandidates.map(async (candidate) => {
+    const result = await runFallbackCandidate({
+      run: params.run,
+      ...candidate,
+    });
+    if (result.success) {
+      return result;
+    }
+    const described = describeFailoverError(result.error);
+    const attempt: FallbackAttempt = {
+      provider: candidate.provider,
+      model: candidate.model,
+      error: described.message,
+      reason: described.reason ?? "unknown",
+      status: described.status,
+      code: described.code,
+      latencyMs: result.latencyMs,
+    };
+    await params.onError?.({
+      provider: candidate.provider,
+      model: candidate.model,
+      error: result.error,
+      attempt: attempts.length + 1,
+      total: candidates.length,
+    });
+    throw attempt;
+  });
+
+  try {
+    const winner = await Promise.any(race);
+    logModelFallbackDecision({
+      decision: "candidate_succeeded",
+      runId: params.runId,
+      requestedProvider: params.provider,
+      requestedModel: params.model,
+      candidate: { provider: winner.provider, model: winner.model },
+      attempt: attempts.length + 1,
+      total: candidates.length,
+      previousAttempts: attempts,
+      isPrimary: false,
+      requestedModelMatched: params.provider === winner.provider && params.model === winner.model,
+      fallbackConfigured: candidates.length > 1,
+    });
+    return buildFallbackSuccess({
+      result: winner.result!,
+      provider: winner.provider,
+      model: winner.model,
+      attempts,
+    });
+  } catch (err) {
+    if (err instanceof AggregateError) {
+      for (const attempt of err.errors) {
+        attempts.push(attempt);
+      }
+    }
+    throwFallbackFailureSummary({
+      attempts,
+      candidates,
+      lastError: err,
+      label: "models",
+      formatAttempt: (attempt) =>
+        `${attempt.provider}/${attempt.model}: ${attempt.error}${
+          attempt.reason ? ` (${attempt.reason})` : ""
+        }`,
+      soonestCooldownExpiry: resolveFallbackSoonestCooldownExpiry({
+        authStore,
+        agentDir: params.agentDir,
+        cfg: params.cfg,
+        candidates,
+      }),
+    });
+  }
+}
+
+let alternatingIndex = 0;
+
+async function runAlternatingFallback<T>(
+  params: {
+    cfg: OpenClawConfig | undefined;
+    provider: string;
+    model: string;
+    runId?: string;
+    agentDir?: string;
+    run: ModelFallbackRunFn<T>;
+    onError?: ModelFallbackErrorHandler;
+  },
+  candidates: ModelCandidate[],
+  authStore: ReturnType<typeof ensureAuthProfileStore> | null,
+  attempts: FallbackAttempt[],
+  cooldownProbeUsedProviders: Set<string>,
+): Promise<ModelFallbackRunResult<T>> {
+  // Alternating strategy:
+  // 1. Still prioritize local models first (sequentially).
+  // 2. If local fails, use round-robin (weighted by cost) for online models.
+
+  const onlineCandidates = candidates.filter((c) => c.isOnline);
+  const localCandidates = candidates.filter((c) => !c.isOnline);
+
+  if (localCandidates.length > 0) {
+    try {
+      return await runSequentialFallback(
+        params,
+        localCandidates,
+        authStore,
+        attempts,
+        cooldownProbeUsedProviders,
+      );
+    } catch (err) {
+      if (!onlineCandidates.length) {
+        throw err;
+      }
+      // Continue to online alternating if local failed.
+    }
+  }
+
+  // Weight-aware round robin for online candidates.
+  // Models with higher costWeight are chosen less frequently.
+  // Implementation: repeat each candidate (1/costWeight * maxWeight) times in a pool.
+  const pool: ModelCandidate[] = [];
+  const maxWeight = Math.max(...onlineCandidates.map((c) => c.costWeight ?? 1));
+
+  for (const candidate of onlineCandidates) {
+    const weight = candidate.costWeight ?? 1;
+    const frequency = Math.max(1, Math.floor(maxWeight / weight));
+    for (let i = 0; i < frequency; i++) {
+      pool.push(candidate);
+    }
+  }
+
+  const sortedPool = [...pool].sort((a, b) => {
+    const keyA = modelKey(a.provider, a.model);
+    const keyB = modelKey(b.provider, b.model);
+    return keyA.localeCompare(keyB);
+  });
+
+  const selectedCandidate = sortedPool[alternatingIndex % sortedPool.length];
+  alternatingIndex = (alternatingIndex + 1) % sortedPool.length;
+
+  // Try the selected candidate first, then fall back to sequential for others.
+  const others = onlineCandidates.filter((c) => c !== selectedCandidate);
+  const reorderedCandidates = [selectedCandidate, ...others];
+
+  return runSequentialFallback(
+    params,
+    reorderedCandidates,
+    authStore,
+    attempts,
+    cooldownProbeUsedProviders,
+  );
 }
 
 export async function runWithImageModelFallback<T>(params: {
